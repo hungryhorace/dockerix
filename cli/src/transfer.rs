@@ -279,7 +279,7 @@ mod tests {
         let before = guest.state().commands.len();
         let opts = sync::PushOpts { max_bytes: 1 << 20, hash: false, clear: false };
         let deadline = Instant::now() + Duration::from_secs(5);
-        let warnings = sync::push(&mut s, cfg, &opts, deadline, &mut |_| {}).unwrap();
+        let warnings = sync::push(&mut s, cfg, &opts, deadline, None, &mut |_| {}).unwrap();
         let sent = guest.state().commands[before..].to_vec();
         s.logout();
         (warnings, sent)

@@ -24,10 +24,12 @@
 //! message and a 0 exit (measured). So `get` archives with the
 //! guest's `cpio` instead (see `fetch`).
 
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{self, Config};
 use crate::exec::shell_quote;
@@ -390,7 +392,25 @@ fn extract_failure(out: &[u8], sent: usize) -> String {
 /// ~11 KB/s inbound that padding alone costs a second; the guest's tar reads
 /// any blocking (it prints an informational `blocksize = N`). ustar, as
 /// `pack`: the sweep has left out any path it cannot hold (`archivable`).
-pub(super) fn tar_paths(dir: &str, paths: &[&str]) -> io::Result<Vec<u8>> {
+///
+/// tar reads the list as it writes the archive, so the list goes to its
+/// stdin from a thread of its own while two more drain stdout and stderr.
+/// Written whole before anything was read, a list over a pipe's 64 KB (a
+/// few thousand paths) stopped both for good once the archive had filled
+/// the other pipe.
+///
+/// Gives up, killing the tar, once `deadline` passes (ErrorKind::TimedOut)
+/// or `interrupt` is raised (ErrorKind::Interrupted). Nothing has gone to
+/// the guest by then.
+pub(super) fn tar_paths(
+    dir: &str,
+    paths: &[&str],
+    deadline: Instant,
+    interrupt: Option<&AtomicBool>,
+) -> io::Result<Vec<u8>> {
+    if let Some(e) = stop_reason(deadline, interrupt) {
+        return Err(e);
+    }
     let mut child = Command::new("tar")
         .args(["cf", "-", "-b", "1", "--format", "ustar", "-C", dir, "--no-recursion", "--null", "-T", "-"])
         .stdin(Stdio::piped())
@@ -404,15 +424,80 @@ pub(super) fn tar_paths(dir: &str, paths: &[&str]) -> io::Result<Vec<u8>> {
         list.extend_from_slice(p.as_bytes());
         list.push(0);
     }
-    child.stdin.take().expect("piped stdin").write_all(&list)?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let feed = thread::spawn(move || stdin.write_all(&list));
+    let out = drain(child.stdout.take().expect("piped stdout"));
+    let err = drain(child.stderr.take().expect("piped stderr"));
+    // Given up on, the threads end as the killed tar's pipes close.
+    let status = wait_or_stop(&mut child, deadline, interrupt)?;
+    let stderr = joined(err).unwrap_or_default();
+    if !status.success() {
         return Err(io::Error::other(format!(
             "tar of work area failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         )));
     }
-    Ok(out.stdout)
+    joined(feed)?;
+    joined(out)
+}
+
+/// A thread reading `from` to its end.
+fn drain(mut from: impl Read + Send + 'static) -> JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        from.read_to_end(&mut buf).map(|_| buf)
+    })
+}
+
+/// What a `drain` or feeding thread came to.
+fn joined<T>(handle: JoinHandle<io::Result<T>>) -> io::Result<T> {
+    handle.join().unwrap_or_else(|_| Err(io::Error::other("a thread archiving the work area panicked")))
+}
+
+/// Why to give up on archiving now, if there is a reason: `interrupt` is
+/// raised, or `deadline` has passed.
+fn stop_reason(deadline: Instant, interrupt: Option<&AtomicBool>) -> Option<io::Error> {
+    if interrupt.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        Some(io::Error::new(ErrorKind::Interrupted, "interrupted while archiving the work area"))
+    } else if Instant::now() >= deadline {
+        Some(io::Error::new(ErrorKind::TimedOut, "timed out archiving the work area"))
+    } else {
+        None
+    }
+}
+
+/// Wait for `child` to exit, or kill it once `stop_reason` gives one and
+/// return that. Looks often at first, so a small archive costs no more
+/// than it takes, then every 50 ms.
+fn wait_or_stop(
+    child: &mut Child,
+    deadline: Instant,
+    interrupt: Option<&AtomicBool>,
+) -> io::Result<ExitStatus> {
+    let mut nap = Duration::from_millis(1);
+    loop {
+        if let Some(e) = stop_reason(deadline, interrupt) {
+            let _ = child.kill();
+            // Reaped if it dies, as it should at once. One that cannot (stuck
+            // in the kernel on a file system that has stopped answering) is
+            // left behind rather than waited on.
+            let until = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            return Err(e);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e);
+            }
+        }
+        thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(50));
+    }
 }
 
 /// Whether `tar_paths` and `pack` can archive the path `rel` (a directory
@@ -488,8 +573,14 @@ mod tests {
         }
     }
 
+    /// A deadline far enough off never to be met.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
     /// The member names in `tar`, as `rel` paths: without `./` or a
-    /// directory's trailing `/`.
+    /// directory's trailing `/`. The archive is fed from a thread, as
+    /// `tar_paths` feeds its list: a long one's listing fills a pipe too.
     fn listed(tar: &[u8]) -> Vec<String> {
         let mut child = Command::new("tar")
             .args(["tf", "-"])
@@ -497,8 +588,11 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(tar).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let out = thread::scope(|s| {
+            s.spawn(move || stdin.write_all(tar).unwrap());
+            child.wait_with_output().unwrap()
+        });
         let text = String::from_utf8(out.stdout).unwrap();
         text.lines().map(|l| l.trim_start_matches("./").trim_end_matches('/').to_string()).collect()
     }
@@ -531,9 +625,72 @@ mod tests {
             }
             assert_eq!(archivable(rel, *is_dir), *fits, "{} bytes: {rel}", rel.len());
             // GNU tar fails on a name it cannot hold; bsdtar leaves it out.
-            let held = tar_paths(dir.to_str().unwrap(), &[rel]).is_ok_and(|t| listed(&t).contains(rel));
+            let held =
+                tar_paths(dir.to_str().unwrap(), &[rel], far(), None).is_ok_and(|t| listed(&t).contains(rel));
             assert_eq!(held, *fits, "the tar here, {} bytes: {rel}", rel.len());
         }
+    }
+
+    /// A list longer than two pipes hold (a few thousand paths: a full push
+    /// of a big work area) is archived, not left with tar and its feeder
+    /// each waiting on the other. Under a timeout, so a deadlock fails the
+    /// test rather than hanging it.
+    #[test]
+    fn tar_paths_takes_a_list_longer_than_two_pipes() {
+        let tmp = tmp_dir("long-list");
+        let dir = tmp.path().to_path_buf();
+        let names: Vec<String> = (0..3000).map(|i| format!("{i:04}-{}", "n".repeat(60))).collect();
+        for n in &names {
+            std::fs::write(dir.join(n), "").unwrap();
+        }
+        let list: usize = names.iter().map(|n| n.len() + 3).sum();
+        assert!(list > 128 * 1024, "{list} bytes of list");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wanted = names.clone();
+        thread::spawn(move || {
+            let paths: Vec<&str> = wanted.iter().map(String::as_str).collect();
+            let _ = tx.send(tar_paths(dir.to_str().unwrap(), &paths, far(), None));
+        });
+        let tar = rx.recv_timeout(Duration::from_secs(60)).expect("tar_paths deadlocked").unwrap();
+        assert_eq!(listed(&tar), names);
+    }
+
+    /// An interrupt or a deadline gone by is met before the tar starts.
+    #[test]
+    fn tar_paths_gives_up_on_an_interrupt_or_the_deadline() {
+        let tmp = tmp_dir("give-up");
+        let dir = tmp.path().to_str().unwrap();
+        std::fs::write(tmp.path().join("a"), "x").unwrap();
+        let raised = AtomicBool::new(true);
+        let e = tar_paths(dir, &["a"], far(), Some(&raised)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Interrupted, "{e}");
+        let e = tar_paths(dir, &["a"], Instant::now(), None).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+        assert!(tar_paths(dir, &["a"], far(), Some(&AtomicBool::new(false))).is_ok());
+    }
+
+    /// A child that does not finish is killed when the interrupt is raised,
+    /// or the deadline passes, and reaped.
+    #[test]
+    fn a_child_that_will_not_finish_is_killed() {
+        let flag = AtomicBool::new(false);
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let begun = Instant::now();
+        let e = thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::SeqCst);
+            });
+            wait_or_stop(&mut child, far(), Some(&flag)).unwrap_err()
+        });
+        assert_eq!(e.kind(), ErrorKind::Interrupted, "{e}");
+        assert!(child.try_wait().unwrap().is_some(), "reaped");
+
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let e = wait_or_stop(&mut child, Instant::now() + Duration::from_millis(100), None).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+        assert!(child.try_wait().unwrap().is_some(), "reaped");
+        assert!(begun.elapsed() < Duration::from_secs(10));
     }
 
     /// `put` refuses a tree holding a path ustar cannot, by name, rather

@@ -32,7 +32,7 @@ pub(super) struct Mapping {
 /// rpcbind's registrations: PMAPPROC_DUMP, version 2 of the portmapper.
 pub(super) fn mappings(portmapper: SocketAddr) -> io::Result<Vec<Mapping>> {
     let reply = call(portmapper, PMAP_PROG, 2, 4, Duration::from_secs(2))?;
-    let mut words = reply.chunks_exact(4).map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]));
+    let mut words = reply.as_chunks::<4>().0.iter().map(|w| u32::from_be_bytes(*w));
     let mut out = Vec::new();
     loop {
         match words.next() {

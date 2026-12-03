@@ -78,3 +78,19 @@ later and drop them here once merged.
   arithmetic in 32 bits. Found by recording what the card received and what
   the guest read back out of the ring; a 512 KB cold NFS read went from
   ~15–25s to 1.2s.
+- `0006-slirp-pad-short-frames.patch` — SLiRP
+  (`podules/common/net/net_slirp.c`, `slirp_output`) hands the NE2000 its
+  frames as they are, and the NE2000 drops one under 40 bytes as a runt
+  (`ne2000_rx_frame`; it pads to 60 only after that check). An Ethernet
+  sender pads a short frame to 60 bytes; SLiRP did not. So the last
+  fragment of a datagram that carries under 6 bytes (a 38-byte frame) never
+  arrived: any UDP datagram to the guest 4 bytes longer than a multiple of
+  1480 was lost, and lost again on every resend. For NFS that is a read
+  reply of 1376, 2856, 4336, 5816 or 7296 bytes (a file of that size, or
+  that much left at its last 8 KB read): the hard mount retried it for
+  ever, `NFS server not responding` and nothing more, with the server
+  answering every retry within milliseconds and the guest's `netstat -s`
+  counting fragments dropped after timeout. A long build over the mount
+  stalled so, eight minutes in, on reading a 2856-byte object it had just
+  compiled. Pad what SLiRP sends to 60 bytes, as QEMU does where SLiRP
+  hands frames to its NICs.

@@ -47,6 +47,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::config::Config;
@@ -224,13 +225,24 @@ pub struct PushOpts {
 /// cache can lag a host edit by up to ~1 s, so a sweep right after a save can
 /// miss it; by the time the push is done the cache has caught up. Bounded
 /// so a file being written continuously cannot hold the command forever.
+///
+/// `interrupt` raised (Ctrl-C, `dockerix kill`, the client gone) stops the
+/// push where nothing is half done: while the changed files are still being
+/// archived here, before any of them has gone to the guest, it is abandoned
+/// with a warning saying so, and the manifest, written only once a pass
+/// has landed, sends them all next time; between passes, it goes no
+/// further. Once an archive is on its way to the guest it lands first, as
+/// cutting it short would leave the guest shell reading the rest of it as
+/// commands. The caller looks at the flag again before running anything.
 pub fn push(
     session: &mut Session,
     cfg: &Config,
     opts: &PushOpts,
     deadline: Instant,
+    interrupt: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&Progress),
 ) -> io::Result<Vec<String>> {
+    let interrupted = || interrupt.is_some_and(|f| f.load(Ordering::SeqCst));
     const MAX_PASSES: usize = 3;
     let container_dir = cfg.container_workarea.as_str();
     let guest_dir = cfg.guest_workarea.as_str();
@@ -269,7 +281,11 @@ pub fn push(
 
     let mut warning = None;
     let mut left_out = LeftOut::default();
-    for _ in 0..MAX_PASSES {
+    for pass in 0..MAX_PASSES {
+        // The first pass meets an interrupt in `tar_paths`, which says so.
+        if pass > 0 && interrupted() {
+            break;
+        }
         let tree = sweep(root, &rules, &mut left_out)?;
         let delta = Delta::between(&manifest.entries, &tree);
         if delta.is_empty() && trusted {
@@ -280,8 +296,21 @@ pub fn push(
             }
             break;
         }
-        let tar =
-            if delta.changed.is_empty() { Vec::new() } else { tar_paths(container_dir, &delta.changed)? };
+        let tar = if delta.changed.is_empty() {
+            Vec::new()
+        } else {
+            match tar_paths(container_dir, &delta.changed, deadline, interrupt) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && interrupted() => {
+                    let abandoned = format!(
+                        "dockerix: work-area push abandoned ({} paths): interrupted while archiving, \
+                         before any of it reached the guest",
+                        delta.changed.len()
+                    );
+                    return Ok(left_out.warnings().into_iter().chain(warning).chain([abandoned]).collect());
+                }
+                r => r?,
+            }
+        };
         if tar.len() > opts.max_bytes {
             return Ok(vec![format!(
                 "dockerix: skipping work-area push ({} bytes exceeds DOCKERIX_SYNC_MAX)",

@@ -185,10 +185,12 @@ own execution time plus a few milliseconds.
   agent an abort for that id; the agent sends the guest tty its interrupt
   character, as the console would, and returns 130. A command still
   waiting for a session stops waiting at once and never runs. An interrupt
-  during the push takes effect once the push has finished (cutting a push
-  short would leave the guest shell reading the rest of the archive as
-  commands), and the command is then not run, so a large work area can
-  make Ctrl-C look slow.
+  while the push is still archiving the changed files, before any of them
+  has gone to the guest, abandons it at once and says so; the next push
+  sends them. Once the archive is on its way, the interrupt takes effect
+  when the push has finished (cutting a push short would leave the guest
+  shell reading the rest of the archive as commands), and the command is
+  then not run, so a large work area can make Ctrl-C look slow.
 - **`dockerix kill PID`** stops an entry of `dockerix ps` from any
   terminal. `ps` names each by the pid of the `rix` in the container that
   asked for it, which the agent reads off its socket. A command on a held
@@ -313,7 +315,10 @@ The patches that made it work are in `patches/nfs-user-server/` and
   guest-originated datagram spanning more than one mbuf, which an 8 KB NFS
   write is (the QEMU/libslirp fix); and the NE2000 emulation's remote-DMA
   ring wrap corrupted about one frame in 37, so one 8 KB read in six was
-  retransmitted after a 2.2 s timeout and reads crawled at 23 KB/s.
+  retransmitted after a 2.2 s timeout and reads crawled at 23 KB/s; and
+  SLiRP sent frames shorter than Ethernet's 60 bytes, which the NE2000
+  drops as runts, so a read whose reply ended in a fragment of a few bytes
+  (a 2856-byte file, say) was lost on every retry and hung the mount.
 
 The export is `all_squash,anonuid=0,anongid=0,insecure`: the guest mounts
 as root, its writes keep the bind mount's ownership (Docker Desktop maps
@@ -444,7 +449,7 @@ does not reach RISC OS, so the console steps that remain are typed by hand.
 
 ## Arculator bugs
 
-Five bugs in upstream Arculator stood in the way, and the image applies a
+Six bugs in upstream Arculator stood in the way, and the image applies a
 patch for each at build time. `patches/arculator/README.md` describes them
 properly, with the diagnosis; the short version:
 
@@ -471,6 +476,12 @@ properly, with the diagnosis; the short version:
   crossing the end of the ring was read back with its tail from the wrong
   buffer and about one 8 KB NFS read in six was retransmitted after a
   timeout.
+- **SLiRP short frames.** SLiRP handed the NE2000 frames under Ethernet's
+  60-byte minimum unpadded, and the NE2000 drops one under 40 bytes as a
+  runt. The last fragment of a datagram 4 bytes longer than a multiple of
+  1480 is such a frame, so that datagram never arrived, however often it
+  was resent: an NFS read of a 2856-byte file, say, and the build doing it
+  hung with `NFS server not responding`. Pad to 60 bytes, as QEMU does.
 
 These are intended to go upstream as issues or pull requests; until then
 the Dockerfile fetches Arculator at a pinned commit and applies them in

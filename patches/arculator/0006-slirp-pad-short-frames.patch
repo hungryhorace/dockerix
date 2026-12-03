@@ -1,0 +1,34 @@
+diff --git a/podules/common/net/net_slirp.c b/podules/common/net/net_slirp.c
+index 8d06817..de9f814 100644
+--- a/podules/common/net/net_slirp.c
++++ b/podules/common/net/net_slirp.c
+@@ -98,12 +98,28 @@ static void net_slirp_free(net_t *net, packet_t *packet)
+ }
+
+
++/*
++ * The shortest Ethernet frame, less its CRC. A sender pads a shorter one with
++ * zeros to this; SLiRP, standing in for the wire and the hosts on it, did
++ * not, and the NE2000 drops a frame under 40 bytes as a runt. So the last
++ * fragment of a datagram, when it carries fewer than 6 bytes (a 38-byte
++ * frame: a UDP reply 4 bytes longer than a multiple of 1480, such as an NFS
++ * read of a 2856-byte file), never arrived, and every resend of the datagram
++ * was lost the same way: a hard NFS mount retried that read for ever.
++ */
++#define ETH_MIN_FRAME 60
++
+ void slirp_output(const unsigned char *pkt, int pkt_len)
+ {
+ 	struct queuepacket *p;
+ 	p = (struct queuepacket *)malloc(sizeof(struct queuepacket));
+-	p->len = pkt_len;
+ 	memcpy(p->data, pkt, pkt_len);
++	if (pkt_len < ETH_MIN_FRAME)
++	{
++		memset(p->data + pkt_len, 0, ETH_MIN_FRAME - pkt_len);
++		pkt_len = ETH_MIN_FRAME;
++	}
++	p->len = pkt_len;
+ 	QueueEnter(*g_slirpq, p);
+ //        aeh54_log("slirp_output %d @%d\n",pkt_len,p);
+ }

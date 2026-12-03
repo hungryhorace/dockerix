@@ -200,7 +200,7 @@ pub fn run(cfg: &Config, opts: ExecOpts) -> io::Result<i32> {
                     progress: &mut |p| reporter.show(p),
                     started: &mut || {},
                 };
-                push_workarea(session, cfg, &request.push_opts(), deadline, &mut output)?;
+                push_workarea(session, cfg, &request.push_opts(), deadline, None, &mut output)?;
             }
             session.launch(&request.command, cols, rows)
         })?;
@@ -291,7 +291,7 @@ pub fn run_command(
     }
     {
         let _g = sync_lock.map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
-        push_workarea(session, cfg, &req.push_opts(), deadline, out)?;
+        push_workarea(session, cfg, &req.push_opts(), deadline, interrupt, out)?;
     }
     if interrupted() {
         return Ok(130);
@@ -305,16 +305,18 @@ pub fn run_command(
 
 /// Push the work area to the guest as a delta, the one place `sync::push` is
 /// called: the tty branch and `run_command` both come here (the latter with
-/// the manifest lock held). Warnings go to `out.warn`, transfer events to
-/// `out.progress`; `out.sink` and `out.started` are untouched.
+/// the manifest lock held, and the run's interrupt flag, which can abandon
+/// the push: see `sync::push`). Warnings go to `out.warn`, transfer events
+/// to `out.progress`; `out.sink` and `out.started` are untouched.
 pub fn push_workarea(
     session: &mut Session,
     cfg: &Config,
     opts: &crate::sync::PushOpts,
     deadline: Instant,
+    interrupt: Option<&AtomicBool>,
     out: &mut Output<'_>,
 ) -> io::Result<()> {
-    for msg in crate::sync::push(session, cfg, opts, deadline, out.progress)? {
+    for msg in crate::sync::push(session, cfg, opts, deadline, interrupt, out.progress)? {
         (out.warn)(&msg);
     }
     Ok(())
@@ -332,6 +334,8 @@ pub struct Output<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::fake_guest::{FakeGuest, Reply};
     use crate::testsupport::work_area;
@@ -572,6 +576,44 @@ __rixmnt() {
         assert!(!guest.state().commands.iter().any(|c| c == "cc hello.c"));
         // The session is fit for the next command.
         assert_eq!(run(&cfg, &mut s, &request("cc hello.c", true)).0, 0);
+    }
+
+    /// An interrupt raised while the push is under way but before anything
+    /// is archived (the guest raises it as the push reads the epoch marker)
+    /// abandons the push, says so, and stops the command: nothing reaches
+    /// the guest, no manifest is written, and the session is fit for the
+    /// next command, whose push is the full one.
+    #[test]
+    fn an_interrupt_while_archiving_abandons_the_push() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let raise = Arc::clone(&flag);
+        let guest = FakeGuest::with(move |cmd| {
+            if cmd.contains(".dockerix-epoch") {
+                raise.store(true, Ordering::SeqCst);
+            }
+            (cmd == "cc hello.c").then(|| Reply::Done("compiled\n".into(), 0))
+        });
+        let (_tmp, _wa, cfg) = push_cfg(&guest, "exec-int-archive");
+        let mut s = guest.login();
+        let mut warnings = Vec::new();
+        let mut warn = |m: &str| warnings.push(m.to_string());
+        let mut output =
+            Output { sink: &mut |_| {}, warn: &mut warn, progress: &mut |_| {}, started: &mut || {} };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let req = request("cc hello.c", true);
+        let code = run_command(&cfg, &mut s, &req, deadline, None, Some(&flag), &mut output).unwrap();
+        assert_eq!(code, 130);
+        assert!(warnings.iter().any(|w| w.contains("push abandoned")), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("full work-area push")), "{warnings:?}");
+        assert!(guest.state().files.is_empty(), "{:?}", guest.state().files.keys());
+        assert!(!guest.state().commands.iter().any(|c| c == "cc hello.c"));
+        assert!(!cfg.sync_manifest.exists());
+
+        // No flag this time (`run` passes none).
+        let (code, out, warnings) = run(&cfg, &mut s, &req);
+        assert_eq!((code, out.as_str()), (0, "compiled\n"));
+        assert!(warnings.iter().any(|w| w.contains("full work-area push")), "{warnings:?}");
+        assert_eq!(guest_file(&guest, "/workarea/hello.c").as_deref(), Some("int main() { return 0; }\n"));
     }
 
     /// With the staging export there, the push goes by NFS: the guest
